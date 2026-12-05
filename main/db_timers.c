@@ -24,6 +24,7 @@
 #include "globals.h"
 #include <esp_wifi.h>
 #include "db_led_indicator.h"
+#include "db_serial.h"
 
 #define TAG "DB_TIMERS"
 
@@ -126,7 +127,8 @@ void db_timer_mavlink_radiostatus_callback(TimerHandle_t pxTimer) {
     if (DB_PARAM_RADIO_MODE == DB_WIFI_MODE_STA || DB_PARAM_RADIO_MODE == DB_WIFI_MODE_ESPNOW_AIR ||
         DB_PARAM_RADIO_MODE == DB_BLUETOOTH_MODE) {
         // ToDo: For BLE only the last connected client is considered.
-        fmav_radio_status_t payload_r = {.fixed = 0, .txbuf=0,
+        fmav_radio_status_t payload_r = {.fixed = 0,
+                .txbuf = DB_PARAM_RADIO_MODE == DB_BLUETOOTH_MODE ? 0 : db_serial_tx_buffer_percent(),
                 .noise = db_esp_signal_quality.gnd_noise_floor,
                 .remnoise = db_esp_signal_quality.air_noise_floor,
                 .remrssi = db_format_rssi(db_esp_signal_quality.air_rssi, db_esp_signal_quality.air_noise_floor),
@@ -143,8 +145,15 @@ void db_timer_mavlink_radiostatus_callback(TimerHandle_t pxTimer) {
         // ToDo: Only the RSSI of the first (Wi-Fi) is considered.
         //  Easier for UDP since we have a nice list with mac addresses to use for mapping.
         //  Harder for TCP -> no MAC addresses available of connected clients
-      fmav_radio_status_t payload_r = {.fixed = UINT8_MAX, .noise = UINT8_MAX, .remnoise = UINT8_MAX, .remrssi=UINT8_MAX, .rssi=db_format_rssi(
-              wifi_sta_list.sta[0].rssi, -88), .rxerrors=0, .txbuf=0};
+        fmav_radio_status_t payload_r = {
+                .fixed = UINT8_MAX,
+                .noise = UINT8_MAX,
+                .remnoise = UINT8_MAX,
+                .remrssi = UINT8_MAX,
+                .txbuf = db_serial_tx_buffer_percent(),
+                .rssi = db_format_rssi(wifi_sta_list.sta[0].rssi, -88),
+                .rxerrors = 0
+        };
         uint16_t len = fmav_msg_radio_status_encode_to_frame_buf(buff, db_get_mav_sys_id(),
                                                                  db_get_mav_comp_id(), &payload_r,
                                                                  &fmav_status_radio);

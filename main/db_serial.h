@@ -27,6 +27,7 @@
 #include "db_mavlink_parser.h"
 
 #define UART_NUM UART_NUM_1             // The UART interface of the ESP32 we use
+#define DB_UART_TX_BUF_SIZE 2048        // FC-bound UART TX ring; RADIO_STATUS.txbuf reports its free capacity
 
 enum DB_MAVLINK_DATA_ORIGIN {
     DB_MAVLINK_DATA_ORIGIN_SERIAL,
@@ -47,6 +48,7 @@ extern fmav_status_t fmav_status_serial;    // fmav parser status struct for par
 extern fmav_status_t fmav_status_radio; // transmit sequence state for generated radio MAVLink messages
 
 int open_serial_socket();
+uint8_t db_serial_tx_buffer_percent(void);
 void write_to_serial(const uint8_t data_buffer[], unsigned int data_length);
 void db_parse_msp_ltm(int tcp_clients[], udp_conn_list_t *udp_connection, uint8_t msp_message_buffer[],
                       unsigned int *serial_read_bytes,

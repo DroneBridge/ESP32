@@ -95,7 +95,8 @@ esp_err_t open_uart_serial_socket() {
     ESP_ERROR_CHECK(uart_set_pin(UART_NUM, DB_PARAM_GPIO_TX, DB_PARAM_GPIO_RX,
                                  flow_control ? DB_PARAM_GPIO_RTS : UART_PIN_NO_CHANGE,
                                  flow_control ? DB_PARAM_GPIO_CTS : UART_PIN_NO_CHANGE));
-    return uart_driver_install(UART_NUM, 1024, 0, 10, NULL, 0);
+    // Keep a TX ring so radio bursts can queue while the UART drains; its free space feeds RADIO_STATUS.txbuf.
+    return uart_driver_install(UART_NUM, 1024, DB_UART_TX_BUF_SIZE, 10, NULL, 0);
 }
 
 /**
@@ -128,6 +129,27 @@ esp_err_t open_serial_socket() {
 #else
     // open UART based serial socket for comms with FC or GCS via FTDI - configured by pins in the web interface
     return open_uart_serial_socket();
+#endif
+}
+
+/**
+ * Returns the percentage of free FC-bound UART TX ring capacity for RADIO_STATUS.txbuf.
+ * @return Free TX capacity from 0 (full) to 100 (empty or no UART TX ring to measure)
+ */
+uint8_t db_serial_tx_buffer_percent(void) {
+#ifdef CONFIG_DB_SERIAL_OPTION_JTAG
+    // The JTAG serial backend has no FC-bound UART TX ring to report.
+    return 100U;
+#else
+    size_t free_bytes = 0U;
+    if (uart_get_tx_buffer_free_size(UART_NUM, &free_bytes) != ESP_OK) {
+        // The UART is not installed yet (or cannot be queried), so there is no queued UART data to report.
+        return 100U;
+    }
+    if (free_bytes > DB_UART_TX_BUF_SIZE) {
+        free_bytes = DB_UART_TX_BUF_SIZE;
+    }
+    return (uint8_t) ((free_bytes * 100U) / DB_UART_TX_BUF_SIZE);
 #endif
 }
 
