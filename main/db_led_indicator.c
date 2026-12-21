@@ -39,6 +39,7 @@ static TickType_t db_status_led_last_serial_mavlink_tick = 0;
 static TickType_t db_status_led_last_radio_tick = 0;
 static bool db_status_led_initialized = false;
 static db_status_led_binding_state_t db_status_led_binding_state = DB_STATUS_LED_BINDING_NONE;
+static TickType_t db_status_led_binding_start_tick = 0;
 
 /**
  * Checks whether an activity timestamp is still inside the LED "on" timeout window.
@@ -115,7 +116,10 @@ void db_status_led_mark_radio_rx() {
  */
 void db_status_led_set_binding_state(db_status_led_binding_state_t state) {
 #ifdef CONFIG_DB_OFFICIAL_BOARD_1_X_C6
-    db_status_led_binding_state = state;
+    if (db_status_led_binding_state != state) {
+        db_status_led_binding_start_tick = xTaskGetTickCount();
+        db_status_led_binding_state = state;
+    }
 #else
     (void) state;
 #endif
@@ -135,13 +139,15 @@ void db_status_led_process() {
     bool should_led_be_on = false;
 
     if (db_status_led_binding_state != DB_STATUS_LED_BINDING_NONE) {
-        const uint32_t elapsed_ms = now_tick * portTICK_PERIOD_MS;
+        const uint32_t elapsed_ms = (now_tick - db_status_led_binding_start_tick) * portTICK_PERIOD_MS;
         switch (db_status_led_binding_state) {
             case DB_STATUS_LED_BINDING_SEARCHING:
-                should_led_be_on = (elapsed_ms % 1000U) < 250U;
+                // One short flash followed by a long pause.
+                should_led_be_on = (elapsed_ms % 2000U) < 200U;
                 break;
             case DB_STATUS_LED_BINDING_NEGOTIATING:
-                should_led_be_on = (elapsed_ms % 250U) < 125U;
+                // Continuous blinking with equal on and off times.
+                should_led_be_on = (elapsed_ms % 400U) < 200U;
                 break;
             case DB_STATUS_LED_BINDING_SUCCESS:
                 should_led_be_on = true;
