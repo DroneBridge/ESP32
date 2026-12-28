@@ -3,7 +3,13 @@
 
 #define CHECK(expr) do { if (!(expr)) { fprintf(stderr, "Failed: %s\n", #expr); return 1; } } while (0)
 
-/** Exercise promotion, disconnect, capacity and send results arriving after replacement. */
+/**
+ * Exercise the UDP registration lifecycle using an in-memory client list.
+ * Check AP promotion and removal, manual save eligibility, full-list replacement and delayed
+ * send results. The test stops at the first failure and does not access flash or open sockets.
+ *
+ * @return Zero if every check passes, or one after printing the first failed expression.
+ */
 int main(void) {
     udp_conn_list_t list = {0};
     struct db_udp_client_t peer = {0};

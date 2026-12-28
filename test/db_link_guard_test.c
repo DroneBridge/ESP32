@@ -22,13 +22,25 @@
 
 static int failures = 0;
 
-/** Report one expectation and count it if it is not met. */
+/**
+ * Print the outcome of one selection check and count a mismatch.
+ * Failures accumulate so the test can report all cases before returning an exit status.
+ *
+ * @param[in] actual Slot index returned by the selection helper, or -1 for no candidate.
+ * @param[in] expected Required slot index, or -1 when every client should be kept.
+ * @param[in] name Null-terminated description printed alongside the result.
+ */
 static void expect(const int actual, const int expected, const char *name) {
     printf("%s %s: %d (expected %d)\n", actual == expected ? "ok  " : "FAIL", name, actual, expected);
     failures += actual != expected;
 }
 
-/** Runs the replacement rules for silent clients. */
+/**
+ * Check client selection with fixed timestamps and eligibility masks.
+ * Cover protected clients, the silence boundary, clock wraparound and an empty list.
+ *
+ * @return Zero if every selection matches its expected slot, or one if any check failed.
+ */
 int main(void) {
     const uint8_t all[] = {1, 1, 1}, none[] = {0, 0, 0}, keep_second[] = {1, 0, 1};
     const uint32_t mixed[] = {9000, 1000, 5000}, active[] = {9000, 7000, 9999};

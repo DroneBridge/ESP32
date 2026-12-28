@@ -25,6 +25,13 @@
 
 #define TCP_TAG "TCP_SERVER_SETUP"
 
+/**
+ * Create an IPv4 TCP listener on all local interfaces with a backlog of one.
+ * The caller configures the listener for polling and owns the returned descriptor.
+ *
+ * @param[in] port Local TCP port in host byte order, from 0 to 65535. Zero requests an ephemeral port.
+ * @return Listening socket descriptor on success, or ESP_FAIL if socket creation, binding or listening fails.
+ */
 int open_tcp_server(int port) {
     char addr_str[128];
 
@@ -56,10 +63,11 @@ int open_tcp_server(int port) {
 }
 
 /**
- * Configure a newly accepted TCP client: non-blocking with keepalive. Without keepalive a peer that lost its Wi-Fi link
- * would occupy its socket until all retransmissions failed, or forever if there is nothing to send.
+ * Request nonblocking I/O and enable keepalive probes on an accepted connection.
+ * The idle time, probe interval and retry count come from the DB_TCP_KEEPALIVE constants.
+ * A keepalive configuration failure is logged and leaves the socket open with any settings already applied.
  *
- * @param client_socket Socket of the accepted client
+ * @param[in] client_socket Connected socket descriptor returned by accept. The control task retains ownership.
  */
 void db_tcp_prepare_client(const int client_socket) {
     const int enable = 1;
@@ -76,10 +84,11 @@ void db_tcp_prepare_client(const int client_socket) {
 }
 
 /**
- * Close a TCP client that no longer answers. The connection is reset instead of closed gracefully (requires
- * CONFIG_LWIP_SO_LINGER). A graceful close would keep the connection in memory for minutes, waiting for a peer that is gone.
+ * Close an evicted TCP connection without waiting for outstanding data to drain.
+ * Request zero-time linger so lwIP can reset the connection and discard unsent data. If setting
+ * linger fails, log the failure and close the socket with its existing settings.
  *
- * @param client_socket Socket of the client
+ * @param[in] client_socket Open client descriptor consumed by this call. The caller must retire the slot.
  */
 void db_tcp_abort_client(const int client_socket) {
     const struct linger reset = {.l_onoff = 1, .l_linger = 0};
@@ -89,6 +98,15 @@ void db_tcp_abort_client(const int client_socket) {
     close(client_socket);
 }
 
+/**
+ * Attempt one write to each active TCP client in slot order.
+ * Skip unused slots and log write errors. Short writes and errors are not retried, and the
+ * control task remains responsible for detecting disconnects and closing sockets.
+ *
+ * @param[in] tcp_clients Array of DB_MAX_TCP_CLIENTS descriptors. Nonpositive values mark unused slots.
+ * @param[in] data Payload buffer borrowed for the duration of the writes.
+ * @param[in] data_length Number of bytes available in data to write to each client.
+ */
 void db_send_to_all_tcp_clients(const int tcp_clients[], uint8_t data[], uint data_length) {
     for (int i = 0; i < DB_MAX_TCP_CLIENTS; i++) {
         if (tcp_clients[i] > 0) {

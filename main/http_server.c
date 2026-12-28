@@ -307,12 +307,11 @@ static esp_err_t settings_clients_udp_post(httpd_req_t *req) {
 }
 
 /**
- * Process a request that shall clear all active UDP connections.
- * ESP32 will remove all maintained UDP connections from its internal list and UDP clients will have to register again.
- * This also clears the one UDP client connection that gets saved to NVM.
+ * Clear the live UDP distribution list and the single destination saved in NVS.
+ * The socket stays open, so a subsequent incoming datagram can register a client again.
  *
- * @param req
- * @return ESP_OK if all was good. Else ESP_FAIL
+ * @param[in] req HTTP server request supplied to the handler. Clearing requires no request fields.
+ * @return ESP_OK after the live list and saved destination have been cleared.
  */
 static esp_err_t settings_clients_clear_udp_get(httpd_req_t *req) {
     db_udp_clear();
@@ -355,10 +354,12 @@ static esp_err_t system_info_get_handler(httpd_req_t *req) {
 }
 
 /**
- * Returns a JSON containing read bytes from UART, number of connected TCP connections and UDP broadcasts as well as the
- * current IP address of the ESP32
- * @param req
- * @return ESP_OK on successfully sending the http request
+ * Report serial traffic counters, network status and registered telemetry clients as JSON.
+ * Copy the UDP list under the client lock, then format and send the response after releasing it.
+ * Clients that register during formatting appear on the next request.
+ *
+ * @param[in,out] req HTTP request used to set the response type and send the JSON body.
+ * @return ESP_OK after attempting the response. The handler does not propagate transmission errors.
  */
 static esp_err_t system_stats_get_handler(httpd_req_t *req) {
     httpd_resp_set_type(req, "application/json");
@@ -406,9 +407,12 @@ static esp_err_t system_stats_get_handler(httpd_req_t *req) {
 }
 
 /**
- * Returns a JSON containing all active UDP connections that the ESP32 sends to
- * @param req
- * @return ESP_OK on successfully sending the http request
+ * Report the registered UDP destinations as IPv4 address and port strings in a JSON array.
+ * Copy the UDP list under the client lock, then format and send the response after releasing it.
+ * Clients that register during formatting appear on the next request.
+ *
+ * @param[in,out] req HTTP request used to set the response type and send the JSON body.
+ * @return ESP_OK after attempting the response. The handler does not propagate transmission errors.
  */
 static esp_err_t system_clients_get_handler(httpd_req_t *req) {
     httpd_resp_set_type(req, "application/json");

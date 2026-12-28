@@ -18,26 +18,27 @@
 #include "db_link_guard.h"
 
 /**
- * Time since we last received something from a client. Correct across the wrap of the 32 bit millisecond clock.
+ * Measure how long a client has gone without sending application data.
+ * Unsigned subtraction handles a clock wrap when the elapsed interval is less than 2^32 milliseconds.
  *
- * @param last_rx_ms Time of the last reception in ms
- * @param now_ms Current time in ms
- * @return Silence of the client in ms
+ * @param[in] last_rx_ms Millisecond timestamp of the last reception or initial registration.
+ * @param[in] now_ms Current reading of the same monotonic clock in milliseconds.
+ * @return Elapsed milliseconds modulo 2^32.
  */
 uint32_t db_client_silence_ms(const uint32_t last_rx_ms, const uint32_t now_ms) {
     return now_ms - last_rx_ms;
 }
 
 /**
- * Select the client that has to make room for a new one when all slots are taken. A peer that lost its Wi-Fi link never
- * says goodbye, so its slot would otherwise block every reconnection. Clients that spoke within the last
- * DB_CLIENT_EVICT_SILENCE_MS are never selected: an active ground station cannot be thrown out by a newcomer.
+ * Choose a replacement candidate without modifying the client list.
+ * Only eligible clients silent for strictly longer than DB_CLIENT_EVICT_SILENCE_MS qualify.
+ * Ties favor the lowest slot index. The caller decides whether to replace the selected client.
  *
- * @param last_rx_ms Time of the last reception for every client in ms
- * @param evictable 1 if the client may be replaced, 0 if it must be kept (e.g. configured by the user)
- * @param count Number of clients
- * @param now_ms Current time in ms
- * @return Index of the client that has been silent the longest or -1 if no client may be replaced
+ * @param[in] last_rx_ms Array of count receive timestamps in milliseconds since boot.
+ * @param[in] evictable Parallel array with a nonzero byte for each replaceable slot and zero for protected slots.
+ * @param[in] count Number of active entries to examine in both arrays. Zero denotes an empty list.
+ * @param[in] now_ms Current time in milliseconds from the same clock as last_rx_ms.
+ * @return Zero-based index of the longest-silent eligible client, or -1 if no client qualifies.
  */
 int db_longest_silent_client(const uint32_t last_rx_ms[], const uint8_t evictable[], const int count,
                              const uint32_t now_ms) {

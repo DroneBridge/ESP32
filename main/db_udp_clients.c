@@ -21,7 +21,21 @@
 #include "db_link_guard.h"
 #include <string.h>
 
-/** Insert or promote an endpoint. True means the caller should complete registration, including any requested save. */
+/**
+ * Register an IPv4 address and port, or refresh an existing registration.
+ * Packets refresh the receive timestamp without changing ownership. An AP assignment or a manual
+ * registration can promote a learned client. A full list admits a new endpoint only when a learned
+ * client has exceeded the silence threshold. Each insertion or promotion gets a new registration ID.
+ *
+ * @param[in,out] list Initialized client list. The caller must serialize access throughout the operation.
+ * @param[in] client Endpoint copied into the list. Set learned for packet discovery, supply the station
+ *                   MAC for AP assignment, or leave the MAC zero for manual configuration.
+ * @param[in] now_ms Milliseconds since boot, modulo 2^32, used for receive times and eviction.
+ * @param[in] save True for a manual save request, including a repeat save of a configured endpoint.
+ *                 The caller performs the NVS write after releasing the list lock.
+ * @return True when registration succeeded and the caller should complete any requested save.
+ *         False for a timestamp refresh, an unchanged registration, or a full list with no eligible slot.
+ */
 bool db_udp_register(udp_conn_list_t *list, struct db_udp_client_t client, uint32_t now_ms, bool save) {
     int slot = list->size;
     for (int i = 0; i < list->size; ++i) {
@@ -57,13 +71,26 @@ bool db_udp_register(udp_conn_list_t *list, struct db_udp_client_t client, uint3
     return true;
 }
 
-/** Compact the list after removing one registration. */
+/**
+ * Remove one registration while keeping the active entries contiguous.
+ * The last entry fills the gap, so callers must identify clients by registration ID across removals.
+ *
+ * @param[in,out] list List held exclusively by the caller. Its active count decreases by one.
+ * @param[in] slot Zero-based index of an active entry, strictly less than the current list size.
+ */
 static void remove_slot(udp_conn_list_t *list, int slot) {
     --list->size;
     if (slot != list->size) list->db_udp_clients[slot] = list->db_udp_clients[list->size];
 }
 
-/** Remove the AP registration belonging to a departing station. */
+/**
+ * Remove the first registration matching a departing access point station.
+ * Only AP registrations carry a station MAC. A zero address would match a client with no AP owner.
+ *
+ * @param[in,out] list Initialized list held exclusively by the caller.
+ * @param[in] mac Six-byte, nonzero station MAC from the Wi-Fi disconnection event.
+ * @return True if a matching entry was removed and the list compacted, false if no match was found.
+ */
 bool db_udp_disconnect(udp_conn_list_t *list, const uint8_t mac[6]) {
     for (int i = 0; i < list->size; ++i) {
         if (memcmp(list->db_udp_clients[i].mac, mac, 6) == 0) {
@@ -74,7 +101,16 @@ bool db_udp_disconnect(udp_conn_list_t *list, const uint8_t mac[6]) {
     return false;
 }
 
-/** Apply a send result only to the same registration. Return true if repeated failures removed it. */
+/**
+ * Apply a completed datagram send to its original registration.
+ * A successful send clears the failure count. Five consecutive failures remove the endpoint.
+ * If the registration disappeared during transmission, the result is discarded.
+ *
+ * @param[in,out] list Current client list held exclusively by the caller.
+ * @param[in] id Registration ID copied before sending, valid even if the entry has moved.
+ * @param[in] success True if sendto accepted the complete datagram, false on a short write or error.
+ * @return True only when this failure removed the registration. False also covers stale IDs.
+ */
 bool db_udp_record_send(udp_conn_list_t *list, uint32_t id, bool success) {
     for (int i = 0; i < list->size; ++i) {
         struct db_udp_client_t *client = &list->db_udp_clients[i];
