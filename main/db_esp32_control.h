@@ -20,27 +20,16 @@
 #ifndef DB_ESP32_DB_ESP32_CONTROL_H
 #define DB_ESP32_DB_ESP32_CONTROL_H
 
-#include <lwip/sockets.h>
+#include "db_udp_clients.h"
 
 #define MULTICAST_IPV4_ADDR "232.10.11.12"  // used for internal telemetry messages between ESP32s
 #define MULTICAST_TTL 1
-#define MAX_UDP_CLIENTS 8
 #define TRANS_RD_BYTES_NUM  8   // amount of bytes read form serial port at once when transparent/MSP/LTM is selected
 #define UDP_BUF_SIZE    2048
 #define UART_BUF_SIZE   (1024)
 
-// per client structure of connected devices in softAP mode
-struct db_udp_client_t {
-    uint8_t mac[6];     // MAC address of connected client
-    struct sockaddr_in udp_client;    // socket address (IP & PORT) of connected client
-    uint8_t send_fail_count; // consecutive send failures; client removed when exceeds threshold
-};
-
-typedef struct udp_conn_list_s {
-    struct db_udp_client_t db_udp_clients[MAX_UDP_CLIENTS]; // The array of list items
-    int size; // The number of items in the list
-    int udp_socket;     // ID of UDP socket
-} udp_conn_list_t;
+void db_udp_snapshot(udp_conn_list_t *snapshot);
+void db_udp_clear(void);
 
 // Used on the ESP AIR side to keep track and used to fill MAVlink RADIO STATUS msg
 typedef struct {

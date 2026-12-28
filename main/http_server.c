@@ -307,21 +307,15 @@ static esp_err_t settings_clients_udp_post(httpd_req_t *req) {
 }
 
 /**
- * Process a request that shall clear all active UDP connections.
- * ESP32 will remove all maintained UDP connections from its internal list and UDP clients will have to register again.
- * This also clears the one UDP client connection that gets saved to NVM.
+ * Clear the live UDP distribution list and the single destination saved in NVS.
+ * The socket stays open, so a subsequent incoming datagram can register a client again.
  *
- * @param req
- * @return ESP_OK if all was good. Else ESP_FAIL
+ * @param[in] req HTTP server request supplied to the handler. Clearing requires no request fields.
+ * @return ESP_OK after the live list and saved destination have been cleared.
  */
 static esp_err_t settings_clients_clear_udp_get(httpd_req_t *req) {
-    for (int i = 0; i < udp_conn_list->size; ++i) {
-        memset(&udp_conn_list->db_udp_clients[i], 0, sizeof(struct db_udp_client_t));
-    }
-    udp_conn_list->size = 0;
-    ESP_LOGI(TAG, "Removed all UDP clients from list!");
-    // Clear saved client as well. Pass any client since it will be ignored as long as clear_client is set to true.
-    save_udp_client_to_nvm(&udp_conn_list->db_udp_clients[0], true);
+    db_udp_clear();
+    save_udp_client_to_nvm(NULL, true);
     return ESP_OK;
 }
 
@@ -360,10 +354,12 @@ static esp_err_t system_info_get_handler(httpd_req_t *req) {
 }
 
 /**
- * Returns a JSON containing read bytes from UART, number of connected TCP connections and UDP broadcasts as well as the
- * current IP address of the ESP32
- * @param req
- * @return ESP_OK on successfully sending the http request
+ * Report serial traffic counters, network status and registered telemetry clients as JSON.
+ * Copy the UDP list under the client lock, then format and send the response after releasing it.
+ * Clients that register during formatting appear on the next request.
+ *
+ * @param[in,out] req HTTP request used to set the response type and send the JSON body.
+ * @return ESP_OK after attempting the response. The handler does not propagate transmission errors.
  */
 static esp_err_t system_stats_get_handler(httpd_req_t *req) {
     httpd_resp_set_type(req, "application/json");
@@ -371,14 +367,16 @@ static esp_err_t system_stats_get_handler(httpd_req_t *req) {
     cJSON_AddNumberToObject(root, "read_bytes", serial_total_byte_count);
     cJSON_AddNumberToObject(root, "serial_dec_mav_msgs", serial_total_decoded_mav_msgs);
     cJSON_AddNumberToObject(root, "tcp_connected", num_connected_tcp_clients);
-    cJSON_AddNumberToObject(root, "udp_connected", udp_conn_list->size);
+    udp_conn_list_t snapshot;
+    db_udp_snapshot(&snapshot);
+    cJSON_AddNumberToObject(root, "udp_connected", snapshot.size);
     // add IP:PORT info on connected UDP clients
     cJSON *udp_clients = cJSON_CreateArray();
-    for (int i = 0; i < udp_conn_list->size; i++) {
+    for (int i = 0; i < snapshot.size; i++) {
         char ip_string[INET_ADDRSTRLEN];
         char ip_port_string[INET_ADDRSTRLEN+10];
-        inet_ntop(AF_INET, &(udp_conn_list->db_udp_clients[i].udp_client.sin_addr), ip_string, INET_ADDRSTRLEN);
-        sprintf(ip_port_string, "%s:%d", ip_string, htons (udp_conn_list->db_udp_clients[i].udp_client.sin_port));
+        inet_ntop(AF_INET, &(snapshot.db_udp_clients[i].udp_client.sin_addr), ip_string, INET_ADDRSTRLEN);
+        sprintf(ip_port_string, "%s:%d", ip_string, htons (snapshot.db_udp_clients[i].udp_client.sin_port));
         cJSON_AddItemToArray(udp_clients, cJSON_CreateString(ip_port_string));
     }
     cJSON_AddItemToObject(root, "udp_clients", udp_clients);
@@ -409,25 +407,24 @@ static esp_err_t system_stats_get_handler(httpd_req_t *req) {
 }
 
 /**
- * Returns a JSON containing all active UDP connections that the ESP32 sends to
- * @param req
- * @return ESP_OK on successfully sending the http request
+ * Report the registered UDP destinations as IPv4 address and port strings in a JSON array.
+ * Copy the UDP list under the client lock, then format and send the response after releasing it.
+ * Clients that register during formatting appear on the next request.
+ *
+ * @param[in,out] req HTTP request used to set the response type and send the JSON body.
+ * @return ESP_OK after attempting the response. The handler does not propagate transmission errors.
  */
 static esp_err_t system_clients_get_handler(httpd_req_t *req) {
     httpd_resp_set_type(req, "application/json");
     cJSON *root = cJSON_CreateObject();
-//    cJSON *tcp_clients = cJSON_CreateArray();
-//    for (int i = 0; i < udp_conn_list->size; i++) {
-//        //TODO: Save the TCP IPs and port during accept and put them here into a JSON
-//    }
-//    cJSON_AddItemToObject(root, "tcp_clients", tcp_clients);
-
+    udp_conn_list_t snapshot;
+    db_udp_snapshot(&snapshot);
     cJSON *udp_clients = cJSON_CreateArray();
-    for (int i = 0; i < udp_conn_list->size; i++) {
+    for (int i = 0; i < snapshot.size; i++) {
         char ip_string[INET_ADDRSTRLEN];
         char ip_port_string[INET_ADDRSTRLEN+10];
-        inet_ntop(AF_INET, &(udp_conn_list->db_udp_clients[i].udp_client.sin_addr), ip_string, INET_ADDRSTRLEN);
-        sprintf(ip_port_string, "%s:%d", ip_string, htons (udp_conn_list->db_udp_clients[i].udp_client.sin_port));
+        inet_ntop(AF_INET, &(snapshot.db_udp_clients[i].udp_client.sin_addr), ip_string, INET_ADDRSTRLEN);
+        sprintf(ip_port_string, "%s:%d", ip_string, htons (snapshot.db_udp_clients[i].udp_client.sin_port));
         cJSON_AddItemToArray(udp_clients, cJSON_CreateString(ip_port_string));
     }
     cJSON_AddItemToObject(root, "udp_clients", udp_clients);

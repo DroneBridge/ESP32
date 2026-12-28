@@ -2,7 +2,8 @@
 This project uses the esp-idf framework v5.4.4 - it compiles for the ESP32 (Classic), ESP32-S2, ESP32-S3, ESP32-C3 & ESP32-C6
 
 # Development Rules
-For every function there must also be a doc string explaining it.
+Document every function, including static helpers and tests, with a descriptive multi-line docstring. Explain its purpose, behavior, and relevant side effects, assumptions, and failure cases. Avoid one-line summaries.
+For C functions, use a Doxygen block above the definition. Include an @param entry for every parameter, explaining its meaning and, where relevant, direction, units, valid range, ownership, and lifetime. For non-void functions, include @return explaining success, errors, and any special values. Use equivalent documentation in other languages.
 Keep a focus on safety, security, reliability and performance of the implementation.
 String parameters (configuration parameters) must not be available via MAVLink parameters, it is enought if they are available via the REST:API and the web-interface.
 The web-interface (frontend) is compiled to a single file with everything included except for some images. Keep it that way. Loading/Requesting additional resources from the ESP32 webserver while loading the web-interface may lead to requests not being served. The webserver may not be able to handle multiple requests (like for loading additional files).
