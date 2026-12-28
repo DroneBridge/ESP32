@@ -315,13 +315,8 @@ static esp_err_t settings_clients_udp_post(httpd_req_t *req) {
  * @return ESP_OK if all was good. Else ESP_FAIL
  */
 static esp_err_t settings_clients_clear_udp_get(httpd_req_t *req) {
-    for (int i = 0; i < udp_conn_list->size; ++i) {
-        memset(&udp_conn_list->db_udp_clients[i], 0, sizeof(struct db_udp_client_t));
-    }
-    udp_conn_list->size = 0;
-    ESP_LOGI(TAG, "Removed all UDP clients from list!");
-    // Clear saved client as well. Pass any client since it will be ignored as long as clear_client is set to true.
-    save_udp_client_to_nvm(&udp_conn_list->db_udp_clients[0], true);
+    db_udp_clear();
+    save_udp_client_to_nvm(NULL, true);
     return ESP_OK;
 }
 
@@ -371,14 +366,16 @@ static esp_err_t system_stats_get_handler(httpd_req_t *req) {
     cJSON_AddNumberToObject(root, "read_bytes", serial_total_byte_count);
     cJSON_AddNumberToObject(root, "serial_dec_mav_msgs", serial_total_decoded_mav_msgs);
     cJSON_AddNumberToObject(root, "tcp_connected", num_connected_tcp_clients);
-    cJSON_AddNumberToObject(root, "udp_connected", udp_conn_list->size);
+    udp_conn_list_t snapshot;
+    db_udp_snapshot(&snapshot);
+    cJSON_AddNumberToObject(root, "udp_connected", snapshot.size);
     // add IP:PORT info on connected UDP clients
     cJSON *udp_clients = cJSON_CreateArray();
-    for (int i = 0; i < udp_conn_list->size; i++) {
+    for (int i = 0; i < snapshot.size; i++) {
         char ip_string[INET_ADDRSTRLEN];
         char ip_port_string[INET_ADDRSTRLEN+10];
-        inet_ntop(AF_INET, &(udp_conn_list->db_udp_clients[i].udp_client.sin_addr), ip_string, INET_ADDRSTRLEN);
-        sprintf(ip_port_string, "%s:%d", ip_string, htons (udp_conn_list->db_udp_clients[i].udp_client.sin_port));
+        inet_ntop(AF_INET, &(snapshot.db_udp_clients[i].udp_client.sin_addr), ip_string, INET_ADDRSTRLEN);
+        sprintf(ip_port_string, "%s:%d", ip_string, htons (snapshot.db_udp_clients[i].udp_client.sin_port));
         cJSON_AddItemToArray(udp_clients, cJSON_CreateString(ip_port_string));
     }
     cJSON_AddItemToObject(root, "udp_clients", udp_clients);
@@ -416,18 +413,14 @@ static esp_err_t system_stats_get_handler(httpd_req_t *req) {
 static esp_err_t system_clients_get_handler(httpd_req_t *req) {
     httpd_resp_set_type(req, "application/json");
     cJSON *root = cJSON_CreateObject();
-//    cJSON *tcp_clients = cJSON_CreateArray();
-//    for (int i = 0; i < udp_conn_list->size; i++) {
-//        //TODO: Save the TCP IPs and port during accept and put them here into a JSON
-//    }
-//    cJSON_AddItemToObject(root, "tcp_clients", tcp_clients);
-
+    udp_conn_list_t snapshot;
+    db_udp_snapshot(&snapshot);
     cJSON *udp_clients = cJSON_CreateArray();
-    for (int i = 0; i < udp_conn_list->size; i++) {
+    for (int i = 0; i < snapshot.size; i++) {
         char ip_string[INET_ADDRSTRLEN];
         char ip_port_string[INET_ADDRSTRLEN+10];
-        inet_ntop(AF_INET, &(udp_conn_list->db_udp_clients[i].udp_client.sin_addr), ip_string, INET_ADDRSTRLEN);
-        sprintf(ip_port_string, "%s:%d", ip_string, htons (udp_conn_list->db_udp_clients[i].udp_client.sin_port));
+        inet_ntop(AF_INET, &(snapshot.db_udp_clients[i].udp_client.sin_addr), ip_string, INET_ADDRSTRLEN);
+        sprintf(ip_port_string, "%s:%d", ip_string, htons (snapshot.db_udp_clients[i].udp_client.sin_port));
         cJSON_AddItemToArray(udp_clients, cJSON_CreateString(ip_port_string));
     }
     cJSON_AddItemToObject(root, "udp_clients", udp_clients);

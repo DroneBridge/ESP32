@@ -51,7 +51,7 @@
 static uint16_t app_port_proxy = APP_PORT_PROXY;
 
 udp_conn_list_t *udp_conn_list;
-static int connected_tcp_clients[CONFIG_LWIP_MAX_ACTIVE_TCP];
+static int connected_tcp_clients[DB_MAX_TCP_CLIENTS];
 int8_t num_connected_tcp_clients = 0;
 
 /**
@@ -166,41 +166,40 @@ int db_open_int_telemetry_udp_socket() {
     return sock;
 }
 
-/**
- * Sends data to all clients that are part of the udp connection list. No resending of packets in case of failure.
- * Special behavior in DroneShow Edition:
- *  - If there is no UDP client detected or manually set, we send packets to broadcast address and pre-defined port so
- *    that the GCS can detect the ESP32.
- *  - This is a feature that can be enabled/disabled by the user together with the target port
- *
- * @param data Buffer with the data to send
- * @param data_length Length of the data in the buffer
- */
+static portMUX_TYPE udp_lock = portMUX_INITIALIZER_UNLOCKED;
+
+/** Copy the current registrations so network and JSON operations run outside the critical section. */
+void db_udp_snapshot(udp_conn_list_t *snapshot) {
+    portENTER_CRITICAL(&udp_lock);
+    *snapshot = *udp_conn_list;
+    portEXIT_CRITICAL(&udp_lock);
+}
+
+/** Forget all clients while preserving the socket and registration counter. */
+void db_udp_clear(void) {
+    portENTER_CRITICAL(&udp_lock);
+    udp_conn_list->size = 0;
+    portEXIT_CRITICAL(&udp_lock);
+}
+
+/** Send to a consistent snapshot and account for failures even if clients move during transmission. */
 void db_send_to_all_udp_clients(const uint8_t *data, uint data_length) {
-    if (udp_conn_list == NULL || udp_conn_list->udp_socket < 0) {
-        return;
-    }
-    for (int i = 0; i < udp_conn_list->size; i++) {  // send to all UDP clients
-        int sent = sendto(udp_conn_list->udp_socket, data, data_length, 0,
-                          (struct sockaddr *) &udp_conn_list->db_udp_clients[i].udp_client,
-                          sizeof(udp_conn_list->db_udp_clients[i].udp_client));
-        if (sent != data_length) {
-            int err = errno;
-            char *client_ip = inet_ntoa(((struct sockaddr_in *)&udp_conn_list->db_udp_clients[i].udp_client)->sin_addr);
-            udp_conn_list->db_udp_clients[i].send_fail_count++;
-            if (udp_conn_list->db_udp_clients[i].send_fail_count >= 5) {
-                ESP_LOGW(TAG, "UDP - Removing unreachable client %s after repeated send failures (last errno: %d)",
-                         client_ip, err);
-                for (int j = i; j < udp_conn_list->size - 1; j++) {
-                    udp_conn_list->db_udp_clients[j] = udp_conn_list->db_udp_clients[j + 1];
-                }
-                udp_conn_list->size--;
-                i--;
-            } else {
-                ESP_LOGE(TAG, "UDP - Error sending (%i/%i) to %s because of %s", sent, data_length, client_ip, strerror(err));
-            }
-        } else {
-            udp_conn_list->db_udp_clients[i].send_fail_count = 0;
+    if (!udp_conn_list) return;
+    udp_conn_list_t snapshot;
+    db_udp_snapshot(&snapshot);
+    if (snapshot.udp_socket < 0) return;
+    for (int i = 0; i < snapshot.size; ++i) {
+        struct db_udp_client_t *client = &snapshot.db_udp_clients[i];
+        int sent = sendto(snapshot.udp_socket, data, data_length, 0,
+                          (struct sockaddr *)&client->udp_client, sizeof(client->udp_client));
+        int err = errno;
+        bool success = sent == data_length;
+        portENTER_CRITICAL(&udp_lock);
+        bool removed = db_udp_record_send(udp_conn_list, client->id, success);
+        portEXIT_CRITICAL(&udp_lock);
+        if (!success) {
+            ESP_LOGW(TAG, "UDP send to %s failed (errno %d)%s", inet_ntoa(client->udp_client.sin_addr),
+                     err, removed ? ", removing unreachable client" : "");
         }
     }
 }
@@ -425,36 +424,10 @@ add_to_known_udp_clients(udp_conn_list_t *n_udp_conn_list, struct db_udp_client_
     if (n_udp_conn_list == NULL) { // Check if the list is NULL
         return false; // Do nothing
     }
-    for (int i = 0; i < n_udp_conn_list->size; i++) {
-        if ((n_udp_conn_list->db_udp_clients[i].udp_client.sin_port == new_db_udp_client.udp_client.sin_port) &&
-            (n_udp_conn_list->db_udp_clients[i].udp_client.sin_addr.s_addr ==
-             new_db_udp_client.udp_client.sin_addr.s_addr)) {
-            if (new_db_udp_client.learned) {
-                n_udp_conn_list->db_udp_clients[i].last_rx_ms = new_db_udp_client.last_rx_ms;
-            } else {
-                n_udp_conn_list->db_udp_clients[i].learned = 0; // now explicitly configured: must not be replaced
-            }
-            return false; // client existing - do not add
-        }
-    }
-    int position = n_udp_conn_list->size;
-    if (n_udp_conn_list->size == MAX_UDP_CLIENTS) {
-        // List is full: replace the learned client that is silent for the longest time. UDP has no disconnect, so without
-        // this a GCS that uses a new local port on every start could no longer receive any data after eight starts.
-        uint32_t last_rx_ms[MAX_UDP_CLIENTS];
-        uint8_t learned[MAX_UDP_CLIENTS];
-        for (int i = 0; i < MAX_UDP_CLIENTS; i++) {
-            last_rx_ms[i] = n_udp_conn_list->db_udp_clients[i].last_rx_ms;
-            learned[i] = n_udp_conn_list->db_udp_clients[i].learned;
-        }
-        position = db_longest_silent_client(last_rx_ms, learned, MAX_UDP_CLIENTS, db_get_time_ms());
-        if (position < 0) {
-            return false; // all clients are active or were configured by the user
-        }
-    } else {
-        n_udp_conn_list->size++; // Increment the size of the list
-    }
-    n_udp_conn_list->db_udp_clients[position] = new_db_udp_client;
+    portENTER_CRITICAL(&udp_lock);
+    bool registered = db_udp_register(n_udp_conn_list, new_db_udp_client, db_get_time_ms(), save_to_nvm);
+    portEXIT_CRITICAL(&udp_lock);
+    if (!registered) return false;
     // some logging
     char ip_port_string[INET_ADDRSTRLEN + 10];
     char ip_string[INET_ADDRSTRLEN];
@@ -483,21 +456,10 @@ bool remove_from_known_udp_clients(udp_conn_list_t *n_udp_conn_list, struct db_u
     if (n_udp_conn_list == NULL) { // Check if the list is NULL
         return false; // Do nothing
     }
-    for (int i = 0; i < n_udp_conn_list->size; i++) { // Loop through the array
-        if (memcmp(n_udp_conn_list->db_udp_clients[i].mac, new_db_udp_client.mac,
-                   sizeof(n_udp_conn_list->db_udp_clients[i].mac)) ==
-            0) { // Compare the current array element with the element
-            // Found a match
-            for (int j = i; j < n_udp_conn_list->size - 1; j++) { // Loop from the current index to the end of the array
-                n_udp_conn_list->db_udp_clients[j] = n_udp_conn_list->db_udp_clients[j +
-                                                                                     1]; // Shift the array elements to the left
-            }
-            n_udp_conn_list->size--; // Decrement the size of the list
-            return true; // Exit the function
-        }
-    }
-    // No match found
-    return false;
+    portENTER_CRITICAL(&udp_lock);
+    bool removed = db_udp_disconnect(n_udp_conn_list, new_db_udp_client.mac);
+    portEXIT_CRITICAL(&udp_lock);
+    return removed;
 }
 
 /**
@@ -724,11 +686,14 @@ _Noreturn void control_module_udp_tcp() {
         vTaskDelete(NULL);
     }
     fcntl(tcp_master_socket, F_SETFL, O_NONBLOCK);
-    for (int i = 0; i < CONFIG_LWIP_MAX_ACTIVE_TCP; i++) {
+    for (int i = 0; i < DB_MAX_TCP_CLIENTS; i++) {
         connected_tcp_clients[i] = -1;
     }
 
-    udp_conn_list->udp_socket = db_open_serial_udp_socket();
+    int udp_fd = db_open_serial_udp_socket();
+    portENTER_CRITICAL(&udp_lock);
+    udp_conn_list->udp_socket = udp_fd;
+    portEXIT_CRITICAL(&udp_lock);
     int db_internal_telem_udp_sock = -1;
     if (DB_PARAM_RADIO_MODE == DB_WIFI_MODE_AP_LR || DB_PARAM_RADIO_MODE == DB_WIFI_MODE_STA) {
         db_internal_telem_udp_sock = db_open_int_telemetry_udp_socket();
@@ -747,8 +712,8 @@ _Noreturn void control_module_udp_tcp() {
     uint8_t msp_message_buffer[UART_BUF_SIZE];
     uint8_t serial_buffer[DB_SERIAL_PACK_SIZE_MAX];
     msp_ltm_port_t db_msp_ltm_port;
-    db_mavlink_parser_t tcp_parsers[CONFIG_LWIP_MAX_ACTIVE_TCP] = {0};
-    uint32_t tcp_last_rx_ms[CONFIG_LWIP_MAX_ACTIVE_TCP] = {0};
+    db_mavlink_parser_t tcp_parsers[DB_MAX_TCP_CLIENTS] = {0};
+    uint32_t tcp_last_rx_ms[DB_MAX_TCP_CLIENTS] = {0};
     db_mavlink_parser_t udp_parser = {0};
     int delay_timer_cnt = 0;
 
@@ -762,7 +727,7 @@ _Noreturn void control_module_udp_tcp() {
 
         handle_tcp_master(tcp_master_socket, connected_tcp_clients, tcp_parsers, tcp_last_rx_ms);
         if (num_connected_tcp_clients != prev_tcp_clients) data_processed = true;
-        for (int i = 0; i < CONFIG_LWIP_MAX_ACTIVE_TCP; i++) {  // handle TCP clients
+        for (int i = 0; i < DB_MAX_TCP_CLIENTS; i++) {  // handle TCP clients
             if (connected_tcp_clients[i] > 0) {
                 ssize_t recv_length = recv(connected_tcp_clients[i], tcp_client_buffer, TCP_BUFF_SIZ, 0);
                 if (recv_length > 0) {
@@ -815,7 +780,6 @@ _Noreturn void control_module_udp_tcp() {
             // client added this way that is silent for the longest time gets replaced.
             // In AP-Mode the devices can be removed based on the IP/MAC address
             new_db_udp_client.learned = 1;
-            new_db_udp_client.last_rx_ms = db_get_time_ms();
             add_to_known_udp_clients(udp_conn_list, new_db_udp_client, false);
         } else {
             // received nothing, keep on going

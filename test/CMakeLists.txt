@@ -25,3 +25,9 @@ target_include_directories(db_link_guard_test PRIVATE ../main)
 
 add_test(NAME db_link_guard_test
         COMMAND db_link_guard_test)
+
+add_executable(db_udp_clients_test db_udp_clients_test.c
+        ../main/db_udp_clients.c ../main/db_link_guard.c)
+target_compile_features(db_udp_clients_test PRIVATE c_std_11)
+target_include_directories(db_udp_clients_test PRIVATE ../main)
+add_test(NAME db_udp_clients_test COMMAND db_udp_clients_test)

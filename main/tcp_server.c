@@ -90,7 +90,7 @@ void db_tcp_abort_client(const int client_socket) {
 }
 
 void db_send_to_all_tcp_clients(const int tcp_clients[], uint8_t data[], uint data_length) {
-    for (int i = 0; i < CONFIG_LWIP_MAX_ACTIVE_TCP; i++) {
+    for (int i = 0; i < DB_MAX_TCP_CLIENTS; i++) {
         if (tcp_clients[i] > 0) {
             ESP_LOGD(TCP_TAG, "Sending %i bytes", data_length);
             int err = write(tcp_clients[i], data, data_length);

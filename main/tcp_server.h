@@ -23,7 +23,7 @@
 #define TCP_BUFF_SIZ 4096
 // All sockets of the ESP32 share CONFIG_LWIP_MAX_SOCKETS. Keep some of them free, so that we can always accept (and then
 // place or refuse) a new TCP client and so that the web interface stays reachable.
-#define DB_MAX_TCP_CLIENTS 4
+#define DB_MAX_TCP_CLIENTS ((CONFIG_LWIP_MAX_ACTIVE_TCP < 4) ? CONFIG_LWIP_MAX_ACTIVE_TCP : 4)
 // A TCP peer that vanished is detected after about IDLE + COUNT * INTERVAL seconds, even if there is no data to send
 #define DB_TCP_KEEPALIVE_IDLE_S 5
 #define DB_TCP_KEEPALIVE_INTERVAL_S 2

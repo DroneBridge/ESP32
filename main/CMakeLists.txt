@@ -13,6 +13,7 @@ set(SRCS
         db_parameters.c
         db_led_indicator.c
         db_link_guard.c
+        db_udp_clients.c
         db_timers.c
 )
 
