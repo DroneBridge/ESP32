@@ -36,6 +36,7 @@
 #include "db_protocol.h"
 #include "tcp_server.h"
 #include "db_esp32_control.h"
+#include "db_link_guard.h"
 #ifdef CONFIG_BT_ENABLED
 #include "db_ble.h"
 #endif
@@ -84,6 +85,13 @@ int db_open_serial_udp_socket() {
     fcntl(udp_socket, F_SETFL, O_NONBLOCK);
     ESP_LOGI(TAG, "Opened UDP socket on port %i", APP_PORT_PROXY_UDP);
     return udp_socket;
+}
+
+/**
+ * @return Time since boot in milliseconds. Wraps after 49.7 days
+ */
+static uint32_t db_get_time_ms(void) {
+    return (uint32_t) (esp_timer_get_time() / 1000);
 }
 
 /**
@@ -326,30 +334,48 @@ void db_send_to_all_radio_clients(uint8_t data[], uint16_t data_length) {
 }
 
 /**
- * Check for incoming connections on TCP server
+ * Check for incoming connections on TCP server. If all slots are taken, the client that has been silent for the longest
+ * time is replaced. The new client is refused if all known clients are active.
  *
  * @param tcp_master_socket Main open TCP socket to accept TCP connections/clients
  * @param tcp_clients List of active TCP client connections (socket IDs)
  * @param tcp_parsers MAVLink parser state indexed by TCP client slot
+ * @param tcp_last_rx_ms Time of the last reception indexed by TCP client slot
  */
-void handle_tcp_master(const int tcp_master_socket, int tcp_clients[], db_mavlink_parser_t tcp_parsers[]) {
+void handle_tcp_master(const int tcp_master_socket, int tcp_clients[], db_mavlink_parser_t tcp_parsers[],
+                       uint32_t tcp_last_rx_ms[]) {
     struct sockaddr_in6 source_addr; // Large enough for both IPv4 or IPv6
     uint32_t addr_len = sizeof(source_addr);
     int new_tcp_client = accept(tcp_master_socket, (struct sockaddr *) &source_addr, &addr_len);
     if (new_tcp_client > 0) {
-        for (int i = 0; i < CONFIG_LWIP_MAX_ACTIVE_TCP; i++) {
-            if (tcp_clients[i] <= 0) {
-                tcp_clients[i] = new_tcp_client;
-                memset(&tcp_parsers[i], 0, sizeof(tcp_parsers[i]));
-                fcntl(tcp_clients[i], F_SETFL, O_NONBLOCK);
-                char addr_str[128];
-                inet_ntoa_r(((struct sockaddr_in *) &source_addr)->sin_addr, addr_str, sizeof(addr_str) - 1);
-                ESP_LOGI(TAG, "TCP: New client connected: %s", addr_str);
-                num_connected_tcp_clients++;
+        const uint32_t now_ms = db_get_time_ms();
+        int slot = -1;
+        for (int i = 0; i < DB_MAX_TCP_CLIENTS && slot < 0; i++) {
+            if (tcp_clients[i] <= 0) slot = i;
+        }
+        if (slot < 0) {
+            // All slots taken: replace the client that is silent for the longest time, it most likely lost its link
+            uint8_t evictable[DB_MAX_TCP_CLIENTS];
+            memset(evictable, 1, sizeof(evictable));
+            slot = db_longest_silent_client(tcp_last_rx_ms, evictable, DB_MAX_TCP_CLIENTS, now_ms);
+            if (slot < 0) {
+                ESP_LOGW(TAG, "TCP: Could not accept connection. Too many active clients connected.");
+                close(new_tcp_client);  // must be closed, otherwise the socket is lost until reboot
                 return;
             }
+            ESP_LOGW(TAG, "TCP: Replacing client %i - silent for %lu ms", slot,
+                     (unsigned long) db_client_silence_ms(tcp_last_rx_ms[slot], now_ms));
+            db_tcp_abort_client(tcp_clients[slot]);
+            num_connected_tcp_clients--;
         }
-        ESP_LOGI(TAG, "TCP: Could not accept connection. Too many clients connected.");
+        tcp_clients[slot] = new_tcp_client;
+        tcp_last_rx_ms[slot] = now_ms;
+        memset(&tcp_parsers[slot], 0, sizeof(tcp_parsers[slot]));
+        db_tcp_prepare_client(new_tcp_client);
+        char addr_str[128];
+        inet_ntoa_r(((struct sockaddr_in *) &source_addr)->sin_addr, addr_str, sizeof(addr_str) - 1);
+        ESP_LOGI(TAG, "TCP: New client connected: %s", addr_str);
+        num_connected_tcp_clients++;
     }
 }
 
@@ -383,6 +409,8 @@ void udp_client_list_destroy(udp_conn_list_t *n_udp_conn_list) {
  * Add a new UDP client to the list of known UDP clients. Checks if client is already known based on IP and port.
  * Added client will receive UDP packets with serial info and will be able to send UDP packets to the serial interface
  * of the ESP32.
+ * If the list is full, the learned client that has been silent for the longest time is replaced. Clients that were
+ * configured by the user or that are connected to our access point are never replaced.
  * PORT, MAC & IP should be set inside new_db_udp_client. If MAC is not set then the device cannot be removed later on.
  *
  * @param n_udp_conn_list Structure containing all UDP connection information
@@ -397,18 +425,36 @@ add_to_known_udp_clients(udp_conn_list_t *n_udp_conn_list, struct db_udp_client_
     if (n_udp_conn_list == NULL) { // Check if the list is NULL
         return false; // Do nothing
     }
-    if (n_udp_conn_list->size == MAX_UDP_CLIENTS) { // Check if the list is full
-        return false; // Do nothing
-    }
     for (int i = 0; i < n_udp_conn_list->size; i++) {
         if ((n_udp_conn_list->db_udp_clients[i].udp_client.sin_port == new_db_udp_client.udp_client.sin_port) &&
             (n_udp_conn_list->db_udp_clients[i].udp_client.sin_addr.s_addr ==
              new_db_udp_client.udp_client.sin_addr.s_addr)) {
+            if (new_db_udp_client.learned) {
+                n_udp_conn_list->db_udp_clients[i].last_rx_ms = new_db_udp_client.last_rx_ms;
+            } else {
+                n_udp_conn_list->db_udp_clients[i].learned = 0; // now explicitly configured: must not be replaced
+            }
             return false; // client existing - do not add
         }
     }
-    n_udp_conn_list->db_udp_clients[n_udp_conn_list->size] = new_db_udp_client; // Copy the element data to the end of the array
-    n_udp_conn_list->size++; // Increment the size of the list
+    int position = n_udp_conn_list->size;
+    if (n_udp_conn_list->size == MAX_UDP_CLIENTS) {
+        // List is full: replace the learned client that is silent for the longest time. UDP has no disconnect, so without
+        // this a GCS that uses a new local port on every start could no longer receive any data after eight starts.
+        uint32_t last_rx_ms[MAX_UDP_CLIENTS];
+        uint8_t learned[MAX_UDP_CLIENTS];
+        for (int i = 0; i < MAX_UDP_CLIENTS; i++) {
+            last_rx_ms[i] = n_udp_conn_list->db_udp_clients[i].last_rx_ms;
+            learned[i] = n_udp_conn_list->db_udp_clients[i].learned;
+        }
+        position = db_longest_silent_client(last_rx_ms, learned, MAX_UDP_CLIENTS, db_get_time_ms());
+        if (position < 0) {
+            return false; // all clients are active or were configured by the user
+        }
+    } else {
+        n_udp_conn_list->size++; // Increment the size of the list
+    }
+    n_udp_conn_list->db_udp_clients[position] = new_db_udp_client;
     // some logging
     char ip_port_string[INET_ADDRSTRLEN + 10];
     char ip_string[INET_ADDRSTRLEN];
@@ -702,6 +748,7 @@ _Noreturn void control_module_udp_tcp() {
     uint8_t serial_buffer[DB_SERIAL_PACK_SIZE_MAX];
     msp_ltm_port_t db_msp_ltm_port;
     db_mavlink_parser_t tcp_parsers[CONFIG_LWIP_MAX_ACTIVE_TCP] = {0};
+    uint32_t tcp_last_rx_ms[CONFIG_LWIP_MAX_ACTIVE_TCP] = {0};
     db_mavlink_parser_t udp_parser = {0};
     int delay_timer_cnt = 0;
 
@@ -713,13 +760,14 @@ _Noreturn void control_module_udp_tcp() {
         uint32_t prev_serial_count = serial_total_byte_count;
         int8_t prev_tcp_clients = num_connected_tcp_clients;
 
-        handle_tcp_master(tcp_master_socket, connected_tcp_clients, tcp_parsers);
+        handle_tcp_master(tcp_master_socket, connected_tcp_clients, tcp_parsers, tcp_last_rx_ms);
         if (num_connected_tcp_clients != prev_tcp_clients) data_processed = true;
         for (int i = 0; i < CONFIG_LWIP_MAX_ACTIVE_TCP; i++) {  // handle TCP clients
             if (connected_tcp_clients[i] > 0) {
                 ssize_t recv_length = recv(connected_tcp_clients[i], tcp_client_buffer, TCP_BUFF_SIZ, 0);
                 if (recv_length > 0) {
                     data_processed = true;
+                    tcp_last_rx_ms[i] = db_get_time_ms();
                     if (DB_PARAM_SERIAL_PROTO == DB_SERIAL_PROTOCOL_MAVLINK) {
                         // Parse, so we can listen in and react to certain messages - function will send parsed messages to serial link.
                         // We can not write to serial first since we might inject packets and do not know when to do so to not "destroy" an existign packet
@@ -763,9 +811,11 @@ _Noreturn void control_module_udp_tcp() {
             }
             // all devices that send us UDP data will be added to the list of UDP receivers
             // Allows to register new app on different port. Used e.g. for UDP conn setup in sta-mode.
-            // Devices/Ports added this way cannot be removed in sta-mode since UDP is connectionless, and we cannot
-            // determine if the client is still existing. This will blow up the list connected devices.
+            // UDP is connectionless, and we cannot determine if the client is still existing. Once the list is full, the
+            // client added this way that is silent for the longest time gets replaced.
             // In AP-Mode the devices can be removed based on the IP/MAC address
+            new_db_udp_client.learned = 1;
+            new_db_udp_client.last_rx_ms = db_get_time_ms();
             add_to_known_udp_clients(udp_conn_list, new_db_udp_client, false);
         } else {
             // received nothing, keep on going

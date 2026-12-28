@@ -34,6 +34,8 @@ struct db_udp_client_t {
     uint8_t mac[6];     // MAC address of connected client
     struct sockaddr_in udp_client;    // socket address (IP & PORT) of connected client
     uint8_t send_fail_count; // consecutive send failures; client removed when exceeds threshold
+    uint8_t learned;    // 1 if added because we received a packet from it. Such a client may be replaced once it is silent
+    uint32_t last_rx_ms;    // time we last received a packet from this client (learned clients only)
 };
 
 typedef struct udp_conn_list_s {

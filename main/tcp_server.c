@@ -21,6 +21,7 @@
 #include "esp_log.h"
 #include "lwip/err.h"
 #include "lwip/sockets.h"
+#include "tcp_server.h"
 
 #define TCP_TAG "TCP_SERVER_SETUP"
 
@@ -52,6 +53,40 @@ int open_tcp_server(int port) {
     }
     ESP_LOGI(TCP_TAG, "Opened TCP server on port %d", port);
     return listen_sock;
+}
+
+/**
+ * Configure a newly accepted TCP client: non-blocking with keepalive. Without keepalive a peer that lost its Wi-Fi link
+ * would occupy its socket until all retransmissions failed, or forever if there is nothing to send.
+ *
+ * @param client_socket Socket of the accepted client
+ */
+void db_tcp_prepare_client(const int client_socket) {
+    const int enable = 1;
+    const int idle = DB_TCP_KEEPALIVE_IDLE_S;
+    const int interval = DB_TCP_KEEPALIVE_INTERVAL_S;
+    const int count = DB_TCP_KEEPALIVE_COUNT;
+    fcntl(client_socket, F_SETFL, O_NONBLOCK);
+    if (setsockopt(client_socket, SOL_SOCKET, SO_KEEPALIVE, &enable, sizeof(enable)) != 0 ||
+        setsockopt(client_socket, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle)) != 0 ||
+        setsockopt(client_socket, IPPROTO_TCP, TCP_KEEPINTVL, &interval, sizeof(interval)) != 0 ||
+        setsockopt(client_socket, IPPROTO_TCP, TCP_KEEPCNT, &count, sizeof(count)) != 0) {
+        ESP_LOGW(TCP_TAG, "Failed to enable keepalive for TCP client: errno %d", errno);
+    }
+}
+
+/**
+ * Close a TCP client that no longer answers. The connection is reset instead of closed gracefully (requires
+ * CONFIG_LWIP_SO_LINGER). A graceful close would keep the connection in memory for minutes, waiting for a peer that is gone.
+ *
+ * @param client_socket Socket of the client
+ */
+void db_tcp_abort_client(const int client_socket) {
+    const struct linger reset = {.l_onoff = 1, .l_linger = 0};
+    if (setsockopt(client_socket, SOL_SOCKET, SO_LINGER, &reset, sizeof(reset)) != 0) {
+        ESP_LOGW(TCP_TAG, "Failed to configure reset of TCP client: errno %d", errno);
+    }
+    close(client_socket);
 }
 
 void db_send_to_all_tcp_clients(const int tcp_clients[], uint8_t data[], uint data_length) {
